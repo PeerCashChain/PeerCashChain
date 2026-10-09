@@ -17,6 +17,7 @@
 package eth
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"time"
@@ -123,6 +124,35 @@ func (h *ethHandler) Handle(peer *eth.Peer, packet eth.Packet) error {
 	}
 }
 
+// maxGossipReorgDepth bounds how far below our current head a propagated or
+// backfilled block may fork and still be acted on. A block that forks deeper
+// than this can never win the total-difficulty fork choice on a ~10s PoW chain
+// (a legitimate reorg is only a handful of blocks deep), while attempting to
+// insert it forces the path state scheme to rewind the persistent trie to the
+// fork point (triedb.Recover -> "Truncating from head") and re-execute every
+// block since, which wedges the node.
+//
+// The value is deliberately kept inside pathdb's in-memory diff-layer window
+// (128 layers): any side block within 64 of the head therefore has a live
+// parent state, so the destructive Recover path is never reached regardless of
+// the configured state scheme. This is node-local admission policy, not a
+// consensus rule - it changes only which announcements a node chooses to act
+// on, never block validity or the canonical chain.
+const maxGossipReorgDepth = 64
+
+// backfillFetchAttempts is how many times a single header request is tried
+// during common-ancestor resolution before the backfill is aborted. A failed
+// or timed-out fetch is retried rather than being misread as a hash mismatch,
+// which would otherwise collapse the bisection toward genesis and make a slow
+// peer trigger a deep, redundant re-import.
+const backfillFetchAttempts = 3
+
+// backfillTimeout is the overall wall-clock budget for a single backfill run.
+// A watchdog releases the single-flight guard after this long, so a stuck or
+// pathologically slow backfill can never permanently block future syncs or
+// silence minedBroadcastLoop. It is a var (not a const) so tests can shorten it.
+var backfillTimeout = 10 * time.Minute
+
 // handleNewBlock imports a block propagated by a peer on a RandomX proof-of-work
 // network. Import failures (e.g. an unknown ancestor because we're behind) are
 // logged but not returned, so the peer is not disconnected over them. A
@@ -152,6 +182,27 @@ func (h *ethHandler) handleNewBlock(peer *eth.Peer, block *types.Block) error {
 		log.Debug("Ignoring future-dated propagated block", "number", block.NumberU64(), "peer", peer.ID())
 		return nil
 	}
+	// Admission policy (duchain): decide whether this announcement is worth acting
+	// on at all, BEFORE spending any PoW verification or insertion effort. These
+	// are the cheapest possible rejections, and they close the state-rollback hole
+	// that wedged the mainnet RPC nodes: a block that is never inserted can never
+	// drag the path-scheme state trie backwards. Such announcements are still
+	// rate-limited by allowAnnounce above, so dropping them here is not a DoS hole.
+	head := h.chain.CurrentBlock().Number.Uint64()
+	// Already have this block - nothing to do, and no reason to re-verify it or
+	// to strike the peer for relaying something we accepted before.
+	if h.chain.HasBlock(block.Hash(), block.NumberU64()) {
+		log.Debug("Ignoring already-known propagated block", "number", block.NumberU64(), "peer", peer.ID())
+		return nil
+	}
+	// Forks deeper than maxGossipReorgDepth below our head cannot win fork choice
+	// and would trigger the catastrophic path-scheme rewind (see the constant's
+	// doc). Drop quietly, without a strike: relaying a stale-but-valid block is
+	// not misbehaviour.
+	if block.NumberU64()+maxGossipReorgDepth < head {
+		log.Debug("Ignoring deep propagated block", "number", block.NumberU64(), "head", head, "peer", peer.ID())
+		return nil
+	}
 	// Authenticate the announcement with its own PoW seal whenever the epoch key
 	// is derivable from our local chain, so a peer cannot trigger imports or
 	// backfills for free. A bogus seal is a protocol violation: ban the peer and
@@ -179,8 +230,7 @@ func (h *ethHandler) handleNewBlock(peer *eth.Peer, block *types.Block) error {
 	}
 	// If the block is more than one ahead of our head, we're missing its
 	// ancestors. Backfill the gap from this peer instead of failing the import;
-	// the announced block will land once we've caught up.
-	head := h.chain.CurrentBlock().Number.Uint64()
+	// the announced block will land once we've caught up. (head was read above.)
 	if block.NumberU64() > head+1 {
 		h.startBackfill(peer, block.NumberU64())
 		return nil
@@ -203,30 +253,95 @@ func (h *ethHandler) handleNewBlock(peer *eth.Peer, block *types.Block) error {
 // startBackfill launches the RandomX gap-sync toward target in the background,
 // unless one is already running.
 func (h *ethHandler) startBackfill(peer *eth.Peer, target uint64) {
+	h.launchBackfill(peer, target, func(ctx context.Context) {
+		h.backfill(ctx, peer, target)
+	})
+}
+
+// launchBackfill runs a backfill worker under the single-flight guard with a
+// watchdog (Fix D). The watchdog guarantees that h.backfilling is released no
+// later than backfillTimeout after the run starts - even if the worker is stuck
+// inside a slow InsertChain - so a wedged backfill can never permanently block
+// future syncs or silence minedBroadcastLoop (which suppresses gossip while
+// h.backfilling is set). Cancelling ctx also lets a cooperative worker bail out
+// between inserts. Splitting the mechanism out from startBackfill lets tests
+// drive it with an injected worker.
+func (h *ethHandler) launchBackfill(peer *eth.Peer, target uint64, run func(context.Context)) {
 	if !h.backfilling.CompareAndSwap(false, true) {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), backfillTimeout)
+	done := make(chan struct{})
 	go func() {
-		defer h.backfilling.Store(false)
-		h.backfill(peer, target)
+		defer close(done)
+		run(ctx)
+	}()
+	go func() {
+		defer cancel()
+		select {
+		case <-done:
+		case <-time.After(backfillTimeout):
+			log.Warn("RandomX backfill watchdog fired, releasing guard", "peer", peer.ID(), "target", target, "timeout", backfillTimeout)
+		}
+		h.backfilling.Store(false)
 	}()
 }
 
 // backfill fetches and imports the missing blocks between our head and target by
 // requesting headers from the peer in batches. Our blocks carry no transactions
 // or uncles, so they are reconstructed from headers alone; tx-bearing chains
-// would additionally need RequestBodies here.
-func (h *ethHandler) backfill(peer *eth.Peer, target uint64) {
+// would additionally need RequestBodies here. ctx is cancelled by the watchdog
+// in launchBackfill; the loop checks it so a long backfill aborts cleanly.
+func (h *ethHandler) backfill(ctx context.Context, peer *eth.Peer, target uint64) {
+	h.backfillWith(ctx, peer, target,
+		func(from uint64, amount int) ([]*types.Header, error) { return h.fetchHeaders(peer, from, amount) },
+		h.chain.InsertChain,
+	)
+}
+
+// headerFetchFn fetches up to amount contiguous headers starting at from.
+type headerFetchFn func(from uint64, amount int) ([]*types.Header, error)
+
+// blockInsertFn inserts a slice of blocks, returning the index processed and any
+// error (the signature of core.BlockChain.InsertChain).
+type blockInsertFn func(types.Blocks) (int, error)
+
+// backfillWith is the testable core of backfill: the header source and block
+// sink are injected so unit tests can exercise the ancestor resolution, the
+// depth guard and the already-canonical skip without real p2p or a real chain.
+func (h *ethHandler) backfillWith(ctx context.Context, peer *eth.Peer, target uint64, fetch headerFetchFn, insert blockInsertFn) {
 	const batch = 128
 
 	// Find where our chain and the peer's chain last agree, so divergent forks
-	// (not just a strict prefix) are handled correctly.
-	ancestor := h.findCommonAncestor(peer, target)
+	// (not just a strict prefix) are handled correctly. A failure here means we
+	// could not get a trustworthy answer from the peer - abort rather than guess
+	// (Fix B).
+	ancestor, err := h.findCommonAncestor(fetch, target)
+	if err != nil {
+		log.Warn("RandomX backfill aborted: could not resolve common ancestor", "peer", peer.ID(), "target", target, "err", err)
+		return
+	}
+	// Refuse backfills that would fork deeper than maxGossipReorgDepth below our
+	// head (Fix B). Same reasoning as the gossip admission guard: we never act on
+	// forks that deep, and a peer steering us there is misbehaving - strike it.
+	head := h.chain.CurrentBlock().Number.Uint64()
+	if head > ancestor && head-ancestor > maxGossipReorgDepth {
+		log.Warn("RandomX backfill refused: common ancestor too deep", "peer", peer.ID(), "ancestor", ancestor, "head", head, "limit", maxGossipReorgDepth)
+		if h.guard.strike(peer.ID()) {
+			h.guard.ban(peer.ID())
+			peer.Disconnect(p2p.DiscSubprotocolError)
+		}
+		return
+	}
 	log.Info("Starting RandomX chain backfill", "peer", peer.ID(), "target", target, "ancestor", ancestor)
 
 	next := ancestor + 1
 	for next <= target {
-		headers, err := h.fetchHeaders(peer, next, batch)
+		if ctx.Err() != nil {
+			log.Warn("RandomX backfill aborted by watchdog", "peer", peer.ID(), "at", next)
+			return
+		}
+		headers, err := fetch(next, batch)
 		if err != nil || len(headers) == 0 {
 			log.Debug("RandomX backfill stopped", "from", next, "got", len(headers), "err", err)
 			return
@@ -239,7 +354,19 @@ func (h *ethHandler) backfill(peer *eth.Peer, target uint64) {
 		// chain.GetHeader() returns nil for in-flight ancestors, causing the
 		// LWMA fallback to produce a wrong difficulty and reject valid blocks.
 		for _, block := range blocks {
-			if _, err := h.chain.InsertChain(types.Blocks{block}); err != nil {
+			if ctx.Err() != nil {
+				log.Warn("RandomX backfill aborted by watchdog", "peer", peer.ID(), "at", block.NumberU64())
+				return
+			}
+			// Skip blocks we already hold canonically (Fix C). An undershot common
+			// ancestor would otherwise re-insert blocks we already have, and on the
+			// path scheme re-inserting a deep canonical block triggers the same
+			// destructive Recover/re-execution as a deep side block. Only genuinely
+			// new blocks are inserted.
+			if h.chain.GetCanonicalHash(block.NumberU64()) == block.Hash() {
+				continue
+			}
+			if _, err := insert(types.Blocks{block}); err != nil {
 				// We asked this peer for its canonical chain from a common ancestor,
 				// so consensus-invalid data here is the peer's fault: strike it, and
 				// ban + disconnect on repeat offence. (Network errors above, by
@@ -333,28 +460,57 @@ func (h *ethHandler) fetchBodies(peer *eth.Peer, hashes []common.Hash) ([]*eth.B
 // canonical chain and the peer's agree, returning that number. Since both sides
 // are canonical chains sharing the same genesis, "hashes match at height n" is
 // monotone (true up to the fork point, false after), so a bisection over
-// [0, min(head, target)] needs only O(log n) header round trips. Any fetch or
-// lookup failure is treated conservatively as a mismatch; the worst case is
-// falling back toward genesis (0), never past the true ancestor.
-func (h *ethHandler) findCommonAncestor(peer *eth.Peer, target uint64) uint64 {
+// [0, min(head, target)] needs only O(log n) header round trips.
+//
+// Only a successfully-fetched header whose hash genuinely differs from ours may
+// lower hi (Fix B). A failed or timed-out probe is retried up to
+// backfillFetchAttempts times and, if it still cannot be answered, aborts the
+// whole search with an error. This is the fix for the slow-peer wedge: the old
+// code treated any fetch error as a mismatch, so a single slow peer collapsed
+// the bisection toward genesis and triggered a deep, redundant re-import.
+func (h *ethHandler) findCommonAncestor(fetch headerFetchFn, target uint64) (uint64, error) {
 	hi := h.chain.CurrentBlock().Number.Uint64()
 	if target < hi {
 		hi = target
 	}
 	// Invariant: everything at or below lo matches (genesis is shared), everything
-	// above hi mismatches or is unknown.
+	// above hi is a confirmed mismatch.
 	lo := uint64(0)
 	for lo < hi {
 		mid := lo + (hi-lo+1)/2
+		theirs, err := fetchSingleHeader(fetch, mid)
+		if err != nil {
+			return 0, fmt.Errorf("common-ancestor probe at %d failed: %w", mid, err)
+		}
 		ours := h.chain.GetHeaderByNumber(mid)
-		hdrs, err := h.fetchHeaders(peer, mid, 1)
-		if err == nil && len(hdrs) == 1 && ours != nil && ours.Hash() == hdrs[0].Hash() {
+		if ours != nil && ours.Hash() == theirs.Hash() {
 			lo = mid
 		} else {
 			hi = mid - 1
 		}
 	}
-	return lo
+	return lo, nil
+}
+
+// fetchSingleHeader fetches exactly the header at number, retrying transient
+// failures (transport errors, timeouts, malformed/empty responses) up to
+// backfillFetchAttempts times. It returns an error only when every attempt
+// failed, so callers can distinguish "the peer could not answer" from "the peer
+// answered, with a different block".
+func fetchSingleHeader(fetch headerFetchFn, number uint64) (*types.Header, error) {
+	var lastErr error
+	for attempt := 0; attempt < backfillFetchAttempts; attempt++ {
+		hdrs, err := fetch(number, 1)
+		switch {
+		case err != nil:
+			lastErr = err
+		case len(hdrs) != 1:
+			lastErr = fmt.Errorf("expected 1 header at %d, got %d", number, len(hdrs))
+		default:
+			return hdrs[0], nil
+		}
+	}
+	return nil, lastErr
 }
 
 // fetchHeaders performs a blocking request for up to amount contiguous headers
