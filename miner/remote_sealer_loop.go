@@ -18,6 +18,7 @@ package miner
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -29,6 +30,10 @@ import (
 // hashrateExpiry is how long a self-reported hashrate is trusted before being
 // dropped from stats, guarding against workers that vanished without notice.
 const hashrateExpiry = 3 * time.Minute
+
+// gateWarnInterval throttles the work-gate WARN log so a polling miner can't
+// spam the logs while the node is behind. It is a var so tests can shorten it.
+var gateWarnInterval = time.Minute
 
 // hashrateSample is a self-reported hashrate with the time it was received.
 type hashrateSample struct {
@@ -45,6 +50,12 @@ func (rs *RemoteSealer) loop() {
 		works        = make(map[common.Hash]*types.Block, remoteWorkCacheSize)
 		workOrder    []common.Hash // FIFO of keys in works, oldest first
 		rates        = make(map[common.Hash]hashrateSample)
+
+		// Work-safety gate state (finding 5). behindSince remembers when the
+		// "peers ahead" condition began, so it can be capped at workGateCap;
+		// lastGateWarn throttles the WARN log.
+		behindSince  time.Time
+		lastGateWarn time.Time
 	)
 
 	headCh := make(chan core.ChainHeadEvent, 1)
@@ -57,6 +68,26 @@ func (rs *RemoteSealer) loop() {
 	for {
 		select {
 		case req := <-rs.fetchWorkCh:
+			// Work-safety gate (finding 5): never hand out work while we are
+			// syncing/backfilling or provably behind the network, so a miner
+			// cannot produce a deep stale block on a rewound/behind head.
+			if rs.status != nil {
+				head := rs.chain.CurrentBlock().Number.Uint64()
+				now := time.Now()
+				refuse, reason, nb := workGate(rs.status, head, behindSince, now)
+				behindSince = nb
+				if reason != "" && now.Sub(lastGateWarn) >= gateWarnInterval {
+					log.Warn("RandomX work gate", "serving", !refuse, "head", head,
+						"network", rs.status.VerifiedPeerHead(), "reason", reason)
+					lastGateWarn = now
+				}
+				if refuse {
+					req.result <- &workResult{err: fmt.Errorf(
+						"node not synced: head %d, network %d (%s)",
+						head, rs.status.VerifiedPeerHead(), reason)}
+					continue
+				}
+			}
 			if currentBlock == nil || currentBlock.Coinbase() != req.coinbase {
 				result := rs.miner.buildRandomXWork(req.coinbase)
 				if result == nil || result.err != nil {

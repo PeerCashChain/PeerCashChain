@@ -142,6 +142,12 @@ type handler struct {
 	backfillStart  atomic.Uint64
 	backfillTarget atomic.Uint64
 
+	// verifiedPeerHead is the highest block number received from a peer whose
+	// PoW seal we actually verified - never a peer's merely advertised height -
+	// so the remote sealer can refuse to serve mining work when we are provably
+	// behind the network without a lying peer being able to halt mining.
+	verifiedPeerHead atomic.Uint64
+
 	database ethdb.Database
 	txpool   txPool
 	blobpool blobPool

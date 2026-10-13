@@ -464,6 +464,8 @@ func (s *Ethereum) ChainDb() ethdb.Database            { return s.chainDb }
 func (s *Ethereum) IsListening() bool                  { return true } // Always listening
 func (s *Ethereum) Downloader() *downloader.Downloader { return s.handler.downloader }
 func (s *Ethereum) Synced() bool                       { return s.handler.synced.Load() }
+func (s *Ethereum) Backfilling() bool                  { return s.handler.backfilling.Load() }
+func (s *Ethereum) VerifiedPeerHead() uint64           { return s.handler.verifiedPeerHead.Load() }
 func (s *Ethereum) SetSynced()                         { s.handler.enableSyncedFeatures() }
 func (s *Ethereum) ArchiveMode() bool                  { return s.config.NoPruning }
 func (s *Ethereum) EngineMaxReorgDepth() uint64        { return s.config.EngineMaxReorgDepth }
@@ -515,7 +517,7 @@ func (s *Ethereum) Start() error {
 	// upstream go-ethereum always registered the ethash remote sealer
 	// regardless of local mining state.
 	if s.blockchain.Config().RandomX != nil {
-		remoteSealer, err := miner.NewRemoteSealer(s.miner, s.blockchain)
+		remoteSealer, err := miner.NewRemoteSealer(s.miner, s.blockchain, s)
 		if err != nil {
 			return fmt.Errorf("failed to start RandomX remote sealer: %w", err)
 		}

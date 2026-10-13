@@ -211,7 +211,15 @@ func (h *ethHandler) handleNewBlock(peer *eth.Peer, block *types.Block) error {
 	// block by block.
 	if pow, ok := h.chain.Engine().(*randomx.RandomX); ok {
 		switch err := pow.VerifySeal(h.chain, header); {
-		case err == nil, errors.Is(err, randomx.ErrUnknownSeedBlock):
+		case err == nil:
+			// Seal verified against our local epoch seed: this is a genuine,
+			// PoW-backed peer head. Record it (if higher) so the remote sealer
+			// can refuse to serve mining work when we are provably behind the
+			// network - without trusting a peer's merely advertised height.
+			(*handler)(h).noteVerifiedPeerHead(block.NumberU64())
+		case errors.Is(err, randomx.ErrUnknownSeedBlock):
+			// Seed block is beyond our head, so the seal can't be checked yet;
+			// neither valid nor invalid. The backfill import validates it later.
 		default:
 			h.guard.ban(peer.ID())
 			return fmt.Errorf("propagated block #%d [%x] has invalid PoW seal: %w", block.NumberU64(), block.Hash(), err)
@@ -248,6 +256,22 @@ func (h *ethHandler) handleNewBlock(peer *eth.Peer, block *types.Block) error {
 	}
 	log.Info("Imported propagated block", "number", block.NumberU64(), "hash", block.Hash(), "peer", peer.ID())
 	return nil
+}
+
+// noteVerifiedPeerHead raises verifiedPeerHead to n if n is higher, via a
+// compare-and-swap loop. Only call it for a block whose PoW seal this node has
+// actually verified, so the value can never be inflated by a peer lying about
+// its height.
+func (h *handler) noteVerifiedPeerHead(n uint64) {
+	for {
+		cur := h.verifiedPeerHead.Load()
+		if n <= cur {
+			return
+		}
+		if h.verifiedPeerHead.CompareAndSwap(cur, n) {
+			return
+		}
+	}
 }
 
 // syncStatus reports whether a RandomX backfill is in progress and, if so, the

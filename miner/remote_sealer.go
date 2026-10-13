@@ -69,6 +69,7 @@ type RemoteSealer struct {
 	miner  *Miner
 	engine *randomx.RandomX
 	chain  *core.BlockChain
+	status syncStatusReader // node sync state, for the work-safety gate
 
 	fetchWorkCh  chan *fetchWorkRequest
 	submitWorkCh chan *submitWorkRequest
@@ -108,8 +109,10 @@ type submitRateRequest struct {
 
 // NewRemoteSealer constructs a RemoteSealer for the given miner and starts
 // its background loop. It returns errNoRandomXEngine if the miner's engine is
-// not RandomX (the caller should only construct this on RandomX chains).
-func NewRemoteSealer(miner *Miner, chain *core.BlockChain) (*RemoteSealer, error) {
+// not RandomX (the caller should only construct this on RandomX chains). status
+// supplies node sync state for the work-safety gate (see workGate); it may be
+// nil, in which case work is served unconditionally (used by tests).
+func NewRemoteSealer(miner *Miner, chain *core.BlockChain, status syncStatusReader) (*RemoteSealer, error) {
 	rx, ok := miner.engine.(*randomx.RandomX)
 	if !ok {
 		return nil, errNoRandomXEngine
@@ -118,6 +121,7 @@ func NewRemoteSealer(miner *Miner, chain *core.BlockChain) (*RemoteSealer, error
 		miner:        miner,
 		engine:       rx,
 		chain:        chain,
+		status:       status,
 		fetchWorkCh:  make(chan *fetchWorkRequest),
 		submitWorkCh: make(chan *submitWorkRequest),
 		submitRateCh: make(chan *submitRateRequest),
