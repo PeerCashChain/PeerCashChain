@@ -253,7 +253,19 @@ func CreateConsensusEngine(config *params.ChainConfig, db ethdb.Database) (conse
 		if v, err := strconv.Atoi(os.Getenv("GETH_RANDOMX_THREADS")); err == nil {
 			threads = v
 		}
-		return randomx.New(randomx.Config{PowMode: randomx.ModeNormal, FullMemory: fullMem, Threads: threads}), nil
+		engine := randomx.New(randomx.Config{PowMode: randomx.ModeNormal, FullMemory: fullMem, Threads: threads})
+		// Release safety gate: refuse to run a real PeerCash network with the
+		// keccak stub (a build missing `-tags randomx`) or with a RandomX
+		// implementation that can't reproduce the canonical mainnet block-1
+		// seal. This is fatal on purpose - a silently-stubbed node rejects
+		// every block and can never sync (the 2026-10-09 "invalid mix digest"
+		// incident). Dev chains are unaffected.
+		if config.ChainID != nil {
+			if err := engine.AssertProductionReady(config.ChainID.Uint64()); err != nil {
+				log.Crit("RandomX build self-check failed - refusing to start", "chainid", config.ChainID, "err", err)
+			}
+		}
+		return engine, nil
 	}
 	if config.TerminalTotalDifficulty == nil {
 		log.Error("Geth only supports PoS networks. Please transition legacy networks using Geth v1.13.x.")

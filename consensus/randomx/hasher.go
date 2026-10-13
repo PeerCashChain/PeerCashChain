@@ -86,6 +86,18 @@ func seedHash(chain consensus.ChainHeaderReader, number uint64) []byte {
 	return crypto.Keccak256(buf[:])
 }
 
+// SeedBlockNumber returns the block number whose hash is the RandomX epoch seed
+// for the given block number: the last block of the previous epoch, or block 0
+// (genesis) for epoch 0. Exported so external tools (e.g. cmd/peercash-sealcheck)
+// can fetch the correct seed block to verify a seal against a remote RPC.
+func SeedBlockNumber(number uint64) uint64 {
+	epoch := number / epochLength
+	if epoch == 0 {
+		return 0
+	}
+	return epoch*epochLength - 1
+}
+
 // seedAvailable reports whether the seed block needed to derive the RandomX key
 // for the given block number is present in the local chain, i.e. whether seedHash
 // would return the real chain-derived key rather than its fallback.

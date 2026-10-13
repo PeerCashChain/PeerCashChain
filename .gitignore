@@ -9,7 +9,11 @@ data/
 **/keystore/
 **/pass.txt
 *.bak
-RandomX/
+# Top-level RandomX C library checkout only. Anchored with a leading slash so it
+# does not also match the consensus/randomx Go package (git on case-insensitive
+# filesystems like Windows otherwise treats "randomx" == "RandomX" and silently
+# ignores new source files added there).
+/RandomX/
 build/bin/
 .claude/settings.local.json
 
