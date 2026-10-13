@@ -135,6 +135,13 @@ type handler struct {
 	backfilling atomic.Bool    // Single-flight guard for the RandomX backfill syncer
 	guard       *announceGuard // Per-peer rate limits, strikes and bans for RandomX block gossip
 
+	// RandomX backfill progress. backfillStart/backfillTarget bound the
+	// in-flight gap-sync so eth_syncing can report real progress while a
+	// backfill runs (it otherwise reads false, since duchain never drives the
+	// beacon downloader). Only meaningful on RandomX chains.
+	backfillStart  atomic.Uint64
+	backfillTarget atomic.Uint64
+
 	database ethdb.Database
 	txpool   txPool
 	blobpool blobPool

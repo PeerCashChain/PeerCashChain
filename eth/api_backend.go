@@ -453,6 +453,17 @@ func (b *EthAPIBackend) SyncProgress(ctx context.Context) ethereum.SyncProgress 
 		prog.StateIndexRemaining = stateRemain
 		prog.TrienodeIndexRemaining = trienodeRemain
 	}
+	// On RandomX chains the beacon downloader is never driven, so Progress()
+	// stays zero and eth_syncing would report "false" even while a RandomX
+	// backfill is pulling tens of thousands of blocks (the 2026-10-13 report:
+	// eth_syncing read false while the node was 31k blocks behind). Overlay the
+	// backfill's own progress so eth_syncing reports true with real
+	// current/highest block numbers while it runs.
+	if active, start, current, highest := b.eth.handler.syncStatus(); active {
+		prog.StartingBlock = start
+		prog.CurrentBlock = current
+		prog.HighestBlock = highest
+	}
 	return prog
 }
 

@@ -250,6 +250,24 @@ func (h *ethHandler) handleNewBlock(peer *eth.Peer, block *types.Block) error {
 	return nil
 }
 
+// syncStatus reports whether a RandomX backfill is in progress and, if so, the
+// block numbers that describe its progress for eth_syncing: where it started,
+// our current head, and the highest block it is working toward (the backfill
+// target). When no backfill is running, or we have already reached the target,
+// it returns active=false and eth_syncing reports "not syncing".
+func (h *handler) syncStatus() (active bool, start, current, highest uint64) {
+	if !h.backfilling.Load() {
+		return false, 0, 0, 0
+	}
+	current = h.chain.CurrentBlock().Number.Uint64()
+	highest = h.backfillTarget.Load()
+	if current >= highest {
+		return false, 0, 0, 0
+	}
+	start = h.backfillStart.Load()
+	return true, start, current, highest
+}
+
 // startBackfill launches the RandomX gap-sync toward target in the background,
 // unless one is already running.
 func (h *ethHandler) startBackfill(peer *eth.Peer, target uint64) {
@@ -270,6 +288,10 @@ func (h *ethHandler) launchBackfill(peer *eth.Peer, target uint64, run func(cont
 	if !h.backfilling.CompareAndSwap(false, true) {
 		return
 	}
+	// Record the gap being filled so eth_syncing can report true with real
+	// current/highest numbers while this runs (see (*handler).syncStatus).
+	h.backfillStart.Store(h.chain.CurrentBlock().Number.Uint64())
+	h.backfillTarget.Store(target)
 	ctx, cancel := context.WithTimeout(context.Background(), backfillTimeout)
 	done := make(chan struct{})
 	go func() {
