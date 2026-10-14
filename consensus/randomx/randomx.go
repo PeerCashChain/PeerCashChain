@@ -22,6 +22,8 @@ package randomx
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/consensus"
@@ -98,7 +100,39 @@ type RandomX struct {
 	sealers    chan Hasher
 	sealerInit sync.Once
 
+	// hashAttempts counts RandomX hashes computed by the MINING threads only
+	// (verification goes through r.hasher, not this counter). A background
+	// reporter samples it to log a live hashrate, since this engine seals real
+	// network blocks so rarely on a single CPU that block-interval estimates are
+	// useless. reportInit starts that reporter exactly once, when mining begins.
+	hashAttempts atomic.Uint64
+	reportInit   sync.Once
+
 	closeOnce sync.Once
+}
+
+// startHashrateReporter launches a goroutine that logs the mining hashrate at a
+// fixed interval, derived from the delta of hashAttempts. It is started lazily
+// on first mining use (see sealerPool) and runs until process exit. It stays
+// silent when no hashing happened in the interval so it adds no noise while the
+// node is merely syncing or idle.
+func (r *RandomX) startHashrateReporter() {
+	const interval = 5 * time.Second
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		var last uint64
+		for range ticker.C {
+			now := r.hashAttempts.Load()
+			delta := now - last
+			last = now
+			if delta == 0 {
+				continue
+			}
+			hps := uint64(float64(delta) / interval.Seconds())
+			r.config.Log.Info("RandomX mining", "hashrate", hps, "threads", r.threads())
+		}
+	}()
 }
 
 // New creates a full RandomX proof-of-work consensus engine.

@@ -108,6 +108,8 @@ func (r *RandomX) sealerPool() chan Hasher {
 		for i := 0; i < n; i++ {
 			r.sealers <- newHasher(r.config.FullMemory)
 		}
+		// Mining has started; begin reporting the live hashrate.
+		r.reportInit.Do(r.startHashrateReporter)
 	})
 	return r.sealers
 }
@@ -135,6 +137,7 @@ func (r *RandomX) mine(block *types.Block, key []byte, id, stride int, startNonc
 			return
 		default:
 			attempts++
+			r.hashAttempts.Add(1)
 			digest := hasher.Hash(key, sealInput(hashSeal, nonce))
 			if meetsTarget(digest, header.Difficulty) {
 				// Found a valid nonce; seal a copy of the header with the solution.
