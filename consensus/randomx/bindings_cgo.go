@@ -139,23 +139,44 @@ func (h *rxHasher) release() {
 // the seed (epoch) changes. This is safe because mining is sequential per block:
 // no VM is mid-hash against the old dataset when a rebuild happens, and every VM
 // re-points to the new dataset (via randomx_vm_set_dataset) before its next hash.
+// The dataset is guarded by an RWMutex, not a plain Mutex, so that many mining
+// threads can hash against it concurrently (read lock) while a rebuild on a key
+// change takes exclusive ownership (write lock). dsGen is bumped on every
+// (re)build: a hasher compares it to the generation its VM is pointed at to know
+// when it must re-point, which is what makes the free-and-rebuild safe.
 var (
-	dsMu      sync.Mutex
+	dsMu      sync.RWMutex
 	dsDataset *C.randomx_dataset
 	dsKey     []byte
+	dsGen     uint64 // incremented on every (re)build; 0 means "none built yet"
 )
 
-// sharedDataset returns the process-wide dataset for key, building it (and
-// freeing any previous one) on a key change. baseFlags must NOT include
-// RANDOMX_FLAG_FULL_MEM.
-func sharedDataset(baseFlags C.randomx_flags, key []byte) *C.randomx_dataset {
+// ensureDataset makes the process-wide dataset current for key, (re)building it
+// under the write lock when the key changed. It deliberately returns NOTHING:
+// the dataset pointer must only ever be read while holding dsMu.RLock (see
+// rxDatasetHasher.Hash), because the write lock is what guarantees no VM is
+// mid-hash against the dataset at the moment it is freed. baseFlags must NOT
+// include RANDOMX_FLAG_FULL_MEM.
+func ensureDataset(baseFlags C.randomx_flags, key []byte) {
+	// Fast path: the dataset is already current for this key.
+	dsMu.RLock()
+	if dsDataset != nil && bytes.Equal(dsKey, key) {
+		dsMu.RUnlock()
+		return
+	}
+	dsMu.RUnlock()
+
+	// Slow path: (re)build under the exclusive lock. Go's RWMutex cannot upgrade
+	// a read lock, so we dropped it above and re-check here under the write lock
+	// in case another writer built the dataset while we were waiting.
 	dsMu.Lock()
 	defer dsMu.Unlock()
-
 	if dsDataset != nil && bytes.Equal(dsKey, key) {
-		return dsDataset
+		return
 	}
 	if dsDataset != nil {
+		// Safe: holding the write lock excludes every reader, so no VM is mid-hash
+		// against dsDataset right now.
 		C.randomx_release_dataset(dsDataset)
 		dsDataset = nil
 	}
@@ -197,40 +218,64 @@ func sharedDataset(baseFlags C.randomx_flags, key []byte) *C.randomx_dataset {
 	C.randomx_release_cache(cache)
 	dsDataset = dataset
 	dsKey = append(dsKey[:0], key...)
-	return dataset
+	dsGen++
 }
 
 // rxDatasetHasher is a full-memory RandomX hasher. Its VM reads from the shared
-// dataset; when the key changes it triggers a (shared) dataset rebuild and
-// re-points its VM at the new dataset.
+// dataset; when the epoch key changes it triggers a (shared) dataset rebuild and
+// re-points its VM at the new dataset. gen records which dataset generation the
+// VM is currently pointed at, so a rebuild that frees and re-allocates the
+// dataset (even back to a previously seen key) always forces a re-point rather
+// than leaving the VM aimed at freed memory.
 type rxDatasetHasher struct {
 	flags C.randomx_flags // includes RANDOMX_FLAG_FULL_MEM (for the VM)
 	base  C.randomx_flags // without FULL_MEM (for cache/dataset allocation)
 	vm    *C.randomx_vm
-	key   []byte
+	gen   uint64 // dataset generation this VM is pointed at (0 = not yet pointed)
 }
 
 // Hash returns the RandomX hash of input under key, using the shared full dataset.
+//
+// Concurrency: ensureDataset may rebuild the dataset (it takes the write lock,
+// which is why it runs outside the RLock below -- RWMutex can't upgrade). The
+// read lock is then held across BOTH the VM re-point check AND the hash itself,
+// so the dataset can never be freed by a concurrent rebuild while this VM is
+// reading it. If a rebuild for a *different* key sneaks into the gap between
+// ensureDataset and the RLock, the key re-check drops the lock and retries, so
+// we never hash input against a dataset built for the wrong key.
 func (h *rxDatasetHasher) Hash(key, input []byte) common.Hash {
-	if h.vm == nil || !bytes.Equal(h.key, key) {
-		ds := sharedDataset(h.base, key)
+	for {
+		ensureDataset(h.base, key)
+
+		dsMu.RLock()
+		if !bytes.Equal(dsKey, key) {
+			// A concurrent rebuild switched to another key in the gap above; retry.
+			dsMu.RUnlock()
+			continue
+		}
 		if h.vm == nil {
-			h.vm = C.randomx_create_vm(h.flags, nil, ds)
+			h.vm = C.randomx_create_vm(h.flags, nil, dsDataset)
 			if h.vm == nil {
+				dsMu.RUnlock()
 				panic("randomx: failed to create full-mem VM")
 			}
-		} else {
-			C.randomx_vm_set_dataset(h.vm, ds)
+			h.gen = dsGen
+		} else if h.gen != dsGen {
+			// Dataset was rebuilt since this VM last hashed; re-point it. Safe under
+			// RLock: set_dataset only swaps this VM's own pointer, and dsDataset
+			// cannot be freed while any reader holds the lock.
+			C.randomx_vm_set_dataset(h.vm, dsDataset)
+			h.gen = dsGen
 		}
-		h.key = append(h.key[:0], key...)
+		var out [32]byte
+		C.randomx_calculate_hash(
+			h.vm,
+			unsafe.Pointer(&input[0]), C.size_t(len(input)),
+			unsafe.Pointer(&out[0]),
+		)
+		dsMu.RUnlock()
+		return common.Hash(out)
 	}
-	var out [32]byte
-	C.randomx_calculate_hash(
-		h.vm,
-		unsafe.Pointer(&input[0]), C.size_t(len(input)),
-		unsafe.Pointer(&out[0]),
-	)
-	return common.Hash(out)
 }
 
 // Close destroys the VM. The shared dataset is intentionally not freed here, as
@@ -241,6 +286,6 @@ func (h *rxDatasetHasher) Close() error {
 		C.randomx_destroy_vm(h.vm)
 		h.vm = nil
 	}
-	h.key = nil
+	h.gen = 0
 	return nil
 }
