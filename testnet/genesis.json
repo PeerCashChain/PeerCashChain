@@ -1,6 +1,6 @@
 {
   "config": {
-    "chainId": 61102,
+    "chainId": 563321,
     "homesteadBlock": 0,
     "eip150Block": 0,
     "eip155Block": 0,
@@ -13,7 +13,7 @@
     "londonBlock": 0,
     "randomx": {}
   },
-  "difficulty": "0x800",
+  "difficulty": "0x20",
   "gasLimit": "0x1c9c380",
   "alloc": {
     "0x0000000000000000000000000000000000000000": { "balance": "0x1" }
