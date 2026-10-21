@@ -434,9 +434,11 @@ func TestBackfillSkipsCanonicalRange(t *testing.T) {
 	}
 }
 
-// TestBackfillRefusesDeepAncestor verifies Fix B's depth guard: a backfill whose
-// common ancestor is more than maxGossipReorgDepth below head is refused, the
-// peer is struck, and nothing is inserted.
+// TestBackfillRefusesDeepAncestor verifies the deep-reorg guard still refuses a
+// fork whose common ancestor is more than maxGossipReorgDepth below head AND that
+// is not heavier than our chain (canonicalProbeFetch serves our own headers above
+// the fork, so the branch carries equal, not greater, work). The peer is struck
+// and nothing is inserted. The heavier-chain case is covered separately below.
 func TestBackfillRefusesDeepAncestor(t *testing.T) {
 	const chainLen = 100
 	chain, _, db := randomXTestChain(t, chainLen, rawdb.HashScheme)
@@ -464,6 +466,85 @@ func TestBackfillRefusesDeepAncestor(t *testing.T) {
 	}
 	if eh.guard.isBanned(peer.ID()) {
 		t.Errorf("peer banned after a single deep-backfill strike (ban should take %d)", violationLimit)
+	}
+}
+
+// heavierForkFetch models a peer whose chain forks from ours just above forkAt
+// and is strictly heavier: single-header ancestor probes diverge above forkAt
+// (so the common ancestor resolves to forkAt), and batch requests return fork
+// headers up to target, each carrying perBlockDiff of difficulty. With a large
+// perBlockDiff the fork outweighs our chain above the ancestor.
+func heavierForkFetch(chain *core.BlockChain, forkAt, target uint64, perBlockDiff *big.Int) headerFetchFn {
+	return func(from uint64, amount int) ([]*types.Header, error) {
+		if amount == 1 {
+			if from <= forkAt {
+				h := chain.GetHeaderByNumber(from)
+				if h == nil {
+					return nil, nil
+				}
+				return []*types.Header{h}, nil
+			}
+			return []*types.Header{{
+				Number:     new(big.Int).SetUint64(from),
+				Difficulty: perBlockDiff,
+				Extra:      []byte("heavier-fork"),
+			}}, nil
+		}
+		out := make([]*types.Header, 0, amount)
+		for n := from; n < from+uint64(amount) && n <= target; n++ {
+			out = append(out, &types.Header{
+				Number:     new(big.Int).SetUint64(n),
+				Difficulty: perBlockDiff,
+				TxHash:     types.EmptyTxsHash,
+				UncleHash:  types.EmptyUncleHash,
+			})
+		}
+		return out, nil
+	}
+}
+
+// TestBackfillAcceptsDeepHeavierChain verifies the work-based guard: a backfill
+// whose common ancestor is deeper than maxGossipReorgDepth is ACCEPTED, and the
+// peer is NOT struck, when the peer's branch is heavier than ours. This is the
+// fix for the mainnet wedge where a low-hashrate miner that drifted onto its own
+// minority fork refused - and banned - the peers offering the heavier canonical
+// chain, isolating itself permanently.
+func TestBackfillAcceptsDeepHeavierChain(t *testing.T) {
+	const chainLen = 100
+	chain, _, db := randomXTestChain(t, chainLen, rawdb.HashScheme)
+	defer chain.Stop()
+	eh := (*ethHandler)(makeHandler(t, chain, db))
+	peer, closePeer := testPeer(t, 6)
+	defer closePeer()
+
+	const forkAt = uint64(20) // head 100 - 20 = 80 > maxGossipReorgDepth (64)
+	head := chain.CurrentBlock()
+	ancHash := chain.GetCanonicalHash(forkAt)
+	ourWork := new(big.Int).Sub(
+		chain.GetTd(head.Hash(), head.Number.Uint64()),
+		chain.GetTd(ancHash, forkAt),
+	)
+	if ourWork.Sign() <= 0 {
+		t.Fatalf("test precondition: our fork-range work should be positive, got %v", ourWork)
+	}
+	// Each fork block carries our entire fork-range work, so the deep fork is
+	// unambiguously heavier than our chain above the ancestor.
+	fetch := heavierForkFetch(chain, forkAt, chainLen, ourWork)
+
+	var inserted int32
+	eh.backfillWith(context.Background(), peer, chainLen, fetch, countingInsert(&inserted))
+
+	if eh.guard.isBanned(peer.ID()) {
+		t.Errorf("peer banned for offering the heavier canonical chain")
+	}
+	eh.guard.mu.Lock()
+	bucket := eh.guard.buckets[peer.ID()]
+	eh.guard.mu.Unlock()
+	if bucket != nil && bucket.strikes > 0 {
+		t.Errorf("peer struck for offering the heavier canonical chain (strikes=%d)", bucket.strikes)
+	}
+	if inserted == 0 {
+		t.Error("heavier deep fork was not imported (inserted=0); the reorg was wrongly refused")
 	}
 }
 

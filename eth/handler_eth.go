@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/big"
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
@@ -367,17 +368,42 @@ func (h *ethHandler) backfillWith(ctx context.Context, peer *eth.Peer, target ui
 		log.Warn("RandomX backfill aborted: could not resolve common ancestor", "peer", peer.ID(), "target", target, "err", err)
 		return
 	}
-	// Refuse backfills that would fork deeper than maxGossipReorgDepth below our
-	// head (Fix B). Same reasoning as the gossip admission guard: we never act on
-	// forks that deep, and a peer steering us there is misbehaving - strike it.
+	// A deep reorg is NOT automatically an attack. PoW fork choice follows the
+	// heaviest chain regardless of how far back the split is, so a low-hashrate
+	// miner that drifted onto its own minority fork must still be able to reorg
+	// back to the heavier canonical chain even when the common ancestor is far
+	// below its head. The original depth-only guard refused - and struck - any
+	// fork deeper than maxGossipReorgDepth, which banned the honest peers offering
+	// the real chain and wedged the node on its own fork permanently (mainnet,
+	// 2026-10-21).
+	//
+	// So for a deep fork we weigh the work: only when the peer's branch carries
+	// MORE cumulative difficulty than ours above the common ancestor is it the
+	// legitimate canonical chain to follow - backfill it, and do not punish the
+	// peer. A deep fork that is not heavier can never win fork choice (and
+	// importing its side blocks is what risks the path-scheme rewind), so that
+	// case is still refused and struck. The weighing is advisory: InsertChain
+	// below re-validates every block's PoW and LWMA difficulty, so a peer that
+	// inflates its headers' difficulty still cannot get a bogus-heavy fork in.
 	head := h.chain.CurrentBlock().Number.Uint64()
 	if head > ancestor && head-ancestor > maxGossipReorgDepth {
-		log.Warn("RandomX backfill refused: common ancestor too deep", "peer", peer.ID(), "ancestor", ancestor, "head", head, "limit", maxGossipReorgDepth)
-		if h.guard.strike(peer.ID()) {
-			h.guard.ban(peer.ID())
-			peer.Disconnect(p2p.DiscSubprotocolError)
+		heavier, err := h.peerForkHeavier(fetch, ancestor, target)
+		switch {
+		case err != nil:
+			// Couldn't weigh the fork (flaky peer, or total difficulty missing).
+			// Don't guess and don't punish - abort; a later announcement retries.
+			log.Warn("RandomX backfill aborted: could not weigh deep fork", "peer", peer.ID(), "ancestor", ancestor, "head", head, "err", err)
+			return
+		case !heavier:
+			log.Warn("RandomX backfill refused: deep fork is not heavier", "peer", peer.ID(), "ancestor", ancestor, "head", head, "limit", maxGossipReorgDepth)
+			if h.guard.strike(peer.ID()) {
+				h.guard.ban(peer.ID())
+				peer.Disconnect(p2p.DiscSubprotocolError)
+			}
+			return
+		default:
+			log.Warn("RandomX accepting deep reorg to heavier chain", "peer", peer.ID(), "ancestor", ancestor, "head", head, "depth", head-ancestor)
 		}
-		return
 	}
 	log.Info("Starting RandomX chain backfill", "peer", peer.ID(), "target", target, "ancestor", ancestor)
 
@@ -430,6 +456,56 @@ func (h *ethHandler) backfillWith(ctx context.Context, peer *eth.Peer, target ui
 		next = last + 1
 	}
 	log.Info("RandomX chain backfill complete", "head", h.chain.CurrentBlock().Number.Uint64())
+}
+
+// peerForkHeavier reports whether the peer's branch, from the common ancestor up
+// to target, carries more cumulative difficulty than our own chain does above the
+// same ancestor - i.e. whether it is the heavier chain that PoW fork choice must
+// follow. Our side is read from stored total difficulty; the peer side is summed
+// from the fork headers it serves (the import loop re-fetches them, so this adds
+// one extra header pass only on the rare deep-reorg path). The result is advisory:
+// InsertChain re-validates every block, so a peer inflating its headers'
+// difficulty still cannot get a bogus-heavy fork imported.
+func (h *ethHandler) peerForkHeavier(fetch headerFetchFn, ancestor, target uint64) (bool, error) {
+	ancHash := h.chain.GetCanonicalHash(ancestor)
+	if ancHash == (common.Hash{}) {
+		return false, fmt.Errorf("no canonical hash at ancestor %d", ancestor)
+	}
+	headHdr := h.chain.CurrentBlock()
+	headTd := h.chain.GetTd(headHdr.Hash(), headHdr.Number.Uint64())
+	ancTd := h.chain.GetTd(ancHash, ancestor)
+	if headTd == nil || ancTd == nil {
+		return false, errors.New("total difficulty unavailable")
+	}
+	ourWork := new(big.Int).Sub(headTd, ancTd)
+
+	const batch = 128
+	peerWork := new(big.Int)
+	for from := ancestor + 1; from <= target; {
+		headers, err := fetch(from, batch)
+		if err != nil {
+			return false, err
+		}
+		if len(headers) == 0 {
+			break
+		}
+		maxN := from - 1
+		for _, hd := range headers {
+			n := hd.Number.Uint64()
+			if n < from || n > target || hd.Difficulty == nil {
+				continue // out of range or malformed; InsertChain is the real check
+			}
+			peerWork.Add(peerWork, hd.Difficulty)
+			if n > maxN {
+				maxN = n
+			}
+		}
+		if maxN < from { // no usable forward headers; stop rather than spin
+			break
+		}
+		from = maxN + 1
+	}
+	return peerWork.Cmp(ourWork) > 0, nil
 }
 
 // assembleBlocks turns a batch of headers into full blocks. For headers with a
