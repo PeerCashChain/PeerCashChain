@@ -148,6 +148,14 @@ type handler struct {
 	// behind the network without a lying peer being able to halt mining.
 	verifiedPeerHead atomic.Uint64
 
+	// Catchup back-off state. Touched only by tryCatchup (the single catchupLoop
+	// goroutine), so no synchronisation is needed. A peer advertising a head it
+	// cannot actually serve would otherwise make catchupLoop re-enter backfill
+	// every catchupInterval forever; these throttle that (see catchupDecision).
+	lastCatchupHead    uint64    // our head at the previous catchup attempt
+	catchupMisses      int       // consecutive attempts that made no head progress
+	catchupBackoffTill time.Time // skip catchup until this time after repeated misses
+
 	database ethdb.Database
 	txpool   txPool
 	blobpool blobPool
@@ -652,6 +660,30 @@ func (h *handler) BroadcastBlock(block *types.Block) {
 
 // minedBroadcastLoop relays every new chain head (locally mined or imported from
 // a peer) to the rest of the network. Only run on RandomX proof-of-work networks.
+// broadcastRecencyWindow bounds which head blocks minedBroadcastLoop re-announces.
+// A head older than this is treated as a block pulled in by a catch-up backfill
+// (which walks the head through many old blocks, each firing a ChainHeadEvent) and
+// is NOT re-broadcast, so a deep backfill cannot burst NewBlock messages and trip a
+// peer's announce token bucket. A freshly mined or freshly gossiped block has a
+// near-now timestamp and IS broadcast - even while a backfill is running - so a
+// miner's own blocks are never muted while it catches up. This replaces an earlier
+// blanket "drop everything while backfilling" gate, which silently muted a miner's
+// block propagation whenever it was behind (or was pinned in catch-up by a peer
+// advertising a high head).
+const broadcastRecencyWindow = 90 * time.Second
+
+// headIsRecent reports whether a head block with the given unix timestamp is new
+// enough to (re)broadcast. Split out as a pure function so the policy is unit
+// testable without the event loop. Future-dated heads (benign clock skew) count as
+// recent; only clearly-old heads are suppressed.
+func headIsRecent(headerTime uint64, nowUnix int64) bool {
+	if nowUnix < 0 {
+		return true
+	}
+	window := uint64(broadcastRecencyWindow / time.Second)
+	return headerTime+window >= uint64(nowUnix)
+}
+
 func (h *handler) minedBroadcastLoop() {
 	defer h.wg.Done()
 
@@ -662,14 +694,16 @@ func (h *handler) minedBroadcastLoop() {
 	for {
 		select {
 		case ev := <-headCh:
-			// Don't re-announce blocks imported during backfill. The backfill
-			// goroutine inserts up to 128 blocks per batch, each firing a
-			// ChainHeadEvent. Re-announcing all of them would burst 128 NewBlock
-			// messages at the serving peer, exhausting its announce token bucket
-			// (burst=16, hard-limit at 80) and getting us banned mid-sync.
-			// Fresh heads (mined locally or received via gossip outside of a
-			// backfill) are still broadcast normally.
-			if h.backfilling.Load() {
+			// Only (re)broadcast a RECENT head (see broadcastRecencyWindow /
+			// headIsRecent). A freshly mined or freshly gossiped block has a near-now
+			// timestamp and is broadcast even while a backfill is running, so a miner
+			// catching up never has its own blocks muted. A backfill walking the head
+			// through many OLD blocks (each firing a ChainHeadEvent) is suppressed here
+			// by age, so re-announcing it can't burst NewBlock messages and exhaust a
+			// peer's token bucket (burst=16, hard-limit at 80). This replaces an earlier
+			// blanket "if h.backfilling.Load() { continue }", which also dropped the
+			// node's own freshly mined blocks.
+			if !headIsRecent(ev.Header.Time, time.Now().Unix()) {
 				continue
 			}
 			if block := h.chain.GetBlock(ev.Header.Hash(), ev.Header.Number.Uint64()); block != nil {
